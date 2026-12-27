@@ -30,6 +30,34 @@ jobs:
           curl -sf -X POST http://127.0.0.1:8080/agent/diagnose -H 'Content-Type: application/json' -d '{}'
           curl -sf -X POST http://127.0.0.1:8080/agent/remediate -H 'Content-Type: application/json' -d '{}'
           docker rm -f app
+      - name: Measured proof (real numbers, artifact)
+        run: |
+          docker run -d --name app -p 8080:8080 $IMAGE:latest
+          sleep 6
+          curl -sf http://127.0.0.1:8080/api/state > proof-healthy.json
+          curl -sf -X POST http://127.0.0.1:8080/incident/trigger -H 'Content-Type: application/json' -d '{"kind":"bad_deploy"}' > /dev/null
+          sleep 6
+          curl -sf http://127.0.0.1:8080/api/state > proof-incident.json
+          curl -sf -X POST http://127.0.0.1:8080/agent/diagnose -H 'Content-Type: application/json' -d '{}' > proof-diagnosis.json
+          curl -sf -X POST http://127.0.0.1:8080/agent/remediate -H 'Content-Type: application/json' -d '{}' > proof-remediation.json
+          curl -sf http://127.0.0.1:8080/metrics > proof-metrics.txt
+          python3 - <<'EOF'
+          import json
+          h=json.load(open('proof-healthy.json')); i=json.load(open('proof-incident.json'))
+          d=json.load(open('proof-diagnosis.json')); r=json.load(open('proof-remediation.json'))
+          pb_h, pb_i = h['services']['playback-api'], i['services']['playback-api']
+          print('PROOF healthy playback:', pb_h)
+          print('PROOF incident playback:', pb_i)
+          print('PROOF diagnosis:', d['diagnosis'])
+          print('PROOF remediation:', r['status'], 'MTTD', r['mttd_s'], 'MTTR', r['mttr_s'], 'probe', r['recovery_probe'])
+          assert pb_i['error_rate'] > 0.2, 'fault must really raise measured error rate'
+          assert r['recovery_probe']['error_rate'] == 0.0
+          EOF
+          docker rm -f app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: measured-proof
+          path: proof-*.json
       - name: Trivy scan
         uses: aquasecurity/trivy-action@master
         with:
