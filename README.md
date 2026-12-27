@@ -42,7 +42,8 @@ flowchart LR
 | Redpanda/Kafka 100 playback events, RabbitMQ queue+DLQ config, Redis cache/rate-limit | **Running in CI** (real containers) |
 | Floci Azure AKS (real k3s) + ACR, Kyverno signed/unsigned, load test | **Running in CI** |
 | Floci AWS S3/SQS/DynamoDB | **Running in CI** |
-| Helm, Argo CD/Rollouts, KEDA, Prometheus/Grafana, Terraform | Manifests in repo, validated/applied where noted in workflows |
+| Prometheus histogram/counters + alerts, Grafana dashboard (4 panels), Loki log ingestion, k6 load | **Running in CI** (`observability.yml`: real containers, PromQL/Loki/Grafana API asserts, screenshot + k6 summary artifacts) |
+| Helm, Argo CD/Rollouts, KEDA, Terraform | Manifests in repo, validated/applied where noted in workflows |
 | Real Azure/AWS cloud | Not claimed. Same code targets real cloud by changing endpoint/credentials. |
 
 ## Run locally (free)
@@ -51,6 +52,17 @@ docker compose up --build
 # http://localhost:8080  (app)  floci-az :4577  floci-aws :4566
 python3 -m unittest discover -s tests -v
 ```
+
+## Observability (run it yourself, free)
+```bash
+docker compose -f observability/docker-compose.observability.yml up --build
+# app :8080  Prometheus :9090  Grafana :3000 (admin/streamshield, dashboard 'StreamShield AI SRE')  Loki :3100
+```
+`/metrics` exposes a real Prometheus histogram (`streamshield_request_duration_seconds_bucket{service,le}`),
+counters by result, active-fault and incident counters — all from actual executions, so
+`histogram_quantile(0.95, ...)` and error-ratio PromQL in the Grafana dashboard move when you
+inject a fault. App logs are pushed to Loki when `LOKI_URL` is set. Alert rules
+(error-budget burn, p95) are in `observability/alerts.yml`. k6: `load/k6.js` (20 VUs).
 
 ## API
 `GET /healthz /readyz /metrics /api/state /api/incidents` · `POST /incident/trigger {kind: latency|bad_deploy|unsigned}` · `POST /agent/diagnose` · `POST /agent/remediate`
