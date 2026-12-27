@@ -60,3 +60,10 @@ Kafka partitioning/lag & KEDA scaling · RabbitMQ DLQ/retry/idempotency · Redis
 
 ## Evidence
 Green workflows + artifacts linked from Actions tab; numbers updated in release notes/README after each run. Sister project: [aks-secure-supply-chain](https://github.com/Subhasis0007/aks-secure-supply-chain) (signed-image gate proof: 500 req, p95 4.3ms, Kyverno denial).
+
+## Verified evidence (2026-12-27)
+- **Live:** https://streamshield-ai-sre.onrender.com/ — health ok; bad-deploy incident diagnosed (MTTD 3.8s) and remediated/rollback (MTTR 7.3s) on the live site.
+- **CI green:** tests, Docker smoke incident flow, Trivy, Syft SBOM, Cosign sign+verify, SLSA provenance. https://github.com/Subhasis0007/streamshield-ai-sre/actions
+- **Floci multi-cloud green:** https://github.com/Subhasis0007/streamshield-ai-sre/actions/runs/52145970044 — real k3s node Ready v1.37.2+k3s1, signed pod 1/1 Running, load **500 requests, 0 errors, p95 3.0ms**, unsigned image **DENIED by Kyverno**, Kafka 100 playback events produced/consumed, RabbitMQ notifications queue, Redis cache/rate-limit, Floci AWS S3/SQS/DynamoDB. Evidence artifacts attached to run.
+- **Supabase:** project `streamshield-ai-sre` created (free), `incidents` table + RLS policies applied. Paste `SUPABASE_URL` + anon key into Render env to persist incidents (keys never committed).
+- **AI key:** set `NVIDIA_API_KEY` in Render env to enable NVIDIA NIM diagnosis; rule-based agent works without it.
