@@ -1,0 +1,31 @@
+# Manifest-validated platform layer (Argo CD, KEDA, HPA). Install controllers to activate.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: {name: streamshield, namespace: argocd}
+spec:
+  project: default
+  source: {repoURL: https://github.com/Subhasis0007/streamshield-ai-sre, targetRevision: main, path: k8s}
+  destination: {server: https://kubernetes.default.svc, namespace: streamshield}
+  syncPolicy: {automated: {prune: true, selfHeal: true}, syncOptions: [CreateNamespace=true]}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: {name: streamshield-kafka-lag, namespace: streamshield}
+spec:
+  scaleTargetRef: {name: streamshield}
+  minReplicaCount: 1
+  maxReplicaCount: 5
+  triggers:
+    - type: kafka
+      metadata: {bootstrapServers: kafka:9092, consumerGroup: telemetry, topic: playback-events, lagThreshold: "100"}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: streamshield, namespace: streamshield}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: streamshield}
+  minReplicas: 1
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource: {name: cpu, target: {type: Utilization, averageUtilization: 70}}
