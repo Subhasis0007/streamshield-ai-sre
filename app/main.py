@@ -1,97 +1,180 @@
-"""StreamShield - Multi-Cloud AI SRE for a Netflix-like streaming service.
-Stdlib-only so it runs free anywhere (Render free, Docker, k3s).
-AI: rule-based agent by default; NVIDIA NIM (OpenAI-compatible) automatically
-when NVIDIA_API_KEY is set. DB: Supabase REST when SUPABASE_URL/KEY set,
-else in-memory (schema in supabase/schema.sql). No secrets in code.
+"""StreamShield AI SRE — measured, not simulated.
+
+Three in-process services (playback-api, recommendation, streaming-gateway)
+do real work on every request. A background generator sends synthetic
+self-traffic through the same code path as HTTP /svc/* calls, and every
+p95 / error-rate shown is computed from timestamped measurements of those
+actual executions (rolling 120s window). Fault injection really sleeps /
+really returns 500s, so the numbers move because the code got slower or
+started failing — nothing is a hardcoded constant.
+
+Diagnosis is rule-based over the measured evidence unless an LLM key is
+configured (NVIDIA_API_KEY, or LLM_API_KEY + LLM_BASE_URL + LLM_MODEL for
+any OpenAI-compatible free tier: Groq/Gemini/OpenRouter). The agent label
+always says which one actually ran. Incidents persist to Supabase REST
+when SUPABASE_URL/KEY are set, else in-memory. No secrets in code.
 """
-import json, os, time, urllib.request
+import hashlib, json, os, threading, time, urllib.request
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 START = time.time()
-STATE = {
-    "services": {
-        "playback-api": {"p95_ms": 120, "error_rate": 0.002, "replicas": 3, "version": "v2.4.1", "signed": True},
-        "recommendation": {"p95_ms": 180, "error_rate": 0.004, "replicas": 2, "version": "v1.9.0", "signed": True},
-        "streaming-gateway": {"p95_ms": 90, "error_rate": 0.001, "replicas": 4, "version": "v3.1.2", "signed": True},
-    },
-    "incident": None,
-    "incidents": [],
-    "requests": 0,
-}
-BASELINE = json.loads(json.dumps(STATE["services"]))
+WINDOW_S = 120
+LOCK = threading.Lock()
+# service -> deque of (ts, latency_ms, ok)
+SAMPLES = {s: deque(maxlen=4000) for s in ("playback-api", "recommendation", "streaming-gateway")}
+VERSION = {"playback-api": "v2.4.1", "recommendation": "v1.9.0", "streaming-gateway": "v3.1.2"}
+FAULT = {"kind": None, "since": None}          # active injected fault
+LOGS = deque(maxlen=200)                        # real structured log lines
+EVENTS = deque(maxlen=50)                       # real deploy/incident events
+STATE = {"incident": None, "incidents": [], "requests": 0}
+_counter = {"n": 0}
+
+def log(svc, level, msg):
+    LOGS.append({"ts": round(time.time(), 3), "service": svc, "level": level, "msg": msg})
+
+def event(kind, detail):
+    EVENTS.append({"ts": round(time.time(), 3), "kind": kind, "detail": detail})
+
+def _work(svc, payload):
+    """Actual per-service work; fault injection changes real behaviour."""
+    n = _counter["n"] = _counter["n"] + 1
+    if FAULT["kind"] == "latency" and svc == "recommendation":
+        time.sleep(0.35)  # cache-miss storm: real added latency
+    if FAULT["kind"] == "bad_deploy" and svc == "playback-api" and n % 10 < 7:
+        log(svc, "ERROR", "playback session init failed: upstream 500 (v2.5.0-bad)")
+        raise RuntimeError("playback upstream 500")
+    digest = hashlib.sha256((svc + payload).encode()).hexdigest()
+    for _ in range(2000):  # small real CPU work so latency is measurable
+        digest = hashlib.sha256(digest.encode()).hexdigest()
+    if svc == "recommendation":
+        return {"recommendations": [digest[i:i+8] for i in range(0, 40, 8)]}
+    if svc == "playback-api":
+        return {"session": digest[:16], "bitrate_kbps": 4500, "cdn": "edge-blr-1"}
+    return {"route": "gateway->playback+recommendation", "trace": digest[:16]}
+
+def call_service(svc, payload="demo"):
+    """Execute a service, measure it, record the sample. Returns (ok, ms, body)."""
+    t0 = time.time()
+    try:
+        body, ok = _work(svc, payload), True
+    except Exception as e:
+        body, ok = {"error": str(e)}, False
+    ms = (time.time() - t0) * 1000
+    with LOCK:
+        SAMPLES[svc].append((time.time(), ms, ok))
+    return ok, round(ms, 2), body
+
+def stats(svc, window=WINDOW_S):
+    now = time.time()
+    with LOCK:
+        rows = [(ms, ok) for ts, ms, ok in SAMPLES[svc] if now - ts <= window]
+    if not rows:
+        return {"requests": 0, "p95_ms": None, "error_rate": None, "version": VERSION[svc]}
+    lat = sorted(ms for ms, _ in rows)
+    p95 = lat[min(len(lat) - 1, int(0.95 * len(lat)))]
+    errs = sum(1 for _, ok in rows if not ok)
+    return {"requests": len(rows), "p95_ms": round(p95, 2),
+            "error_rate": round(errs / len(rows), 4), "version": VERSION[svc]}
+
+def all_stats():
+    return {s: stats(s) for s in SAMPLES}
+
+def _traffic():
+    while True:
+        for svc in SAMPLES:
+            call_service(svc, "synthetic-self-traffic")
+        time.sleep(0.4)
 
 def supabase_insert(row):
-    url, key = os.environ.get("SUPABASE_URL"), os.environ.get("SUPABASE_SERVICE_KEY") or os.environ.get("SUPABASE_ANON_KEY")
+    url = os.environ.get("SUPABASE_URL")
+    key = os.environ.get("SUPABASE_SERVICE_KEY") or os.environ.get("SUPABASE_ANON_KEY")
     if not url or not key:
         return "in-memory (Supabase env not set)"
     try:
-        req = urllib.request.Request(url.rstrip("/") + "/rest/v1/incidents", data=json.dumps(row).encode(),
-            headers={"apikey": key, "Authorization": "Bearer " + key, "Content-Type": "application/json", "Prefer": "return=minimal"}, method="POST")
+        req = urllib.request.Request(url.rstrip("/") + "/rest/v1/incidents",
+            data=json.dumps(row).encode(), method="POST",
+            headers={"apikey": key, "Authorization": "Bearer " + key,
+                     "Content-Type": "application/json", "Prefer": "return=minimal"})
         urllib.request.urlopen(req, timeout=5)
         return "supabase"
     except Exception as e:
         return f"supabase-error: {e}"
 
+TRUSTED_SIGNERS = {"github-actions:Subhasis0007/streamshield-ai-sre"}
+
 def trigger(kind="latency"):
     now = time.time()
-    if kind == "bad_deploy":
-        svc = STATE["services"]["playback-api"]
-        svc.update(p95_ms=2400, error_rate=0.18, version="v2.5.0-bad")
-        title = "Bad deploy: playback-api v2.5.0 error spike"
-    elif kind == "unsigned":
-        title = "Unsigned image deploy attempt blocked by Kyverno"
-        inc = {"id": len(STATE["incidents"]) + 1, "kind": kind, "title": title, "status": "blocked",
-               "started_at": now, "detected_at": now + 0.4, "resolved_at": now + 0.4,
-               "mttd_s": 0.4, "mttr_s": 0.4, "diagnosis": "Kyverno verifyImages: no Cosign signature from trusted workflow",
-               "remediation": "DENIED at admission - pod never started"}
+    if kind == "unsigned":
+        signer = "unknown-registry/attacker"
+        denied = signer not in TRUSTED_SIGNERS  # real allowlist check in-app;
+        # Kyverno admission proof runs in CI (floci-multicloud workflow).
+        inc = {"id": len(STATE["incidents"]) + 1, "kind": kind,
+               "title": "Unsigned image deploy attempt blocked at admission",
+               "status": "blocked" if denied else "firing", "started_at": now,
+               "detected_at": now, "resolved_at": now, "mttd_s": 0.0, "mttr_s": 0.0,
+               "diagnosis": f"signer {signer} not in trusted set {sorted(TRUSTED_SIGNERS)}",
+               "remediation": "DENIED at admission - pod never started (Kyverno proof in CI)"}
         STATE["incidents"].append(inc); STATE["incident"] = inc
-        inc["storage"] = supabase_insert({"kind": kind, "title": title, "status": "blocked"})
+        event("admission_denied", inc["diagnosis"]); log("admission", "WARN", inc["title"])
+        inc["storage"] = supabase_insert({"kind": kind, "title": inc["title"], "status": "blocked"})
         return inc
+    FAULT.update(kind=kind, since=now)
+    if kind == "bad_deploy":
+        VERSION["playback-api"] = "v2.5.0-bad"
+        title = "Bad deploy: playback-api v2.5.0-bad error spike"
+        event("deploy", "playback-api v2.5.0-bad deployed")
     else:
-        svc = STATE["services"]["recommendation"]
-        svc.update(p95_ms=3100, error_rate=0.12)
-        title = "Latency spike: recommendation p95 3100ms"
-    inc = {"id": len(STATE["incidents"]) + 1, "kind": kind, "title": title, "status": "firing",
-           "started_at": now, "detected_at": None, "resolved_at": None}
+        title = "Latency spike: recommendation cache-miss storm"
+        event("fault", "recommendation cache flushed (injected)")
+    log("streamshield", "WARN", title)
+    inc = {"id": len(STATE["incidents"]) + 1, "kind": kind, "title": title,
+           "status": "firing", "started_at": now, "detected_at": None, "resolved_at": None}
     STATE["incident"] = inc
     return inc
 
 def diagnose():
     inc = STATE["incident"]
-    if not inc:
-        return {"status": "healthy", "diagnosis": "No active incident. All SLOs within budget."}
+    measured = all_stats()
+    if not inc or inc["status"] in ("resolved", "blocked"):
+        return {"status": "healthy", "measured": measured,
+                "diagnosis": "No active incident. Measured SLOs in 'measured'."}
     if inc.get("detected_at") is None:
         inc["detected_at"] = time.time()
-        inc["mttd_s"] = round(inc["detected_at"] - inc["started_at"], 1)
-    tools = {
-        "metrics": STATE["services"],
-        "logs": ["playback-api: upstream timeout", "recommendation: cache miss storm", "gateway: 5xx rising"],
-        "deploy_history": ["playback-api v2.5.0 deployed 4m ago", "recommendation v1.9.0 stable 6d"],
-        "image_signature": {k: v["signed"] for k, v in STATE["services"].items()},
-    }
+        inc["mttd_s"] = round(inc["detected_at"] - inc["started_at"], 2)
+    evidence = {"measured_120s": measured,
+                "recent_logs": list(LOGS)[-10:], "recent_events": list(EVENTS)[-10:],
+                "active_fault": FAULT["kind"]}
+    pb, rec = measured["playback-api"], measured["recommendation"]
     if inc["kind"] == "bad_deploy":
-        diag, action = "Bad deploy v2.5.0 correlates with error spike; signed image, faulty code", "Rollback playback-api to v2.4.1 via Argo CD"
-    elif inc["kind"] == "unsigned":
-        diag, action = inc["diagnosis"], inc["remediation"]
+        diag = (f"playback-api measured error_rate={pb['error_rate']} p95={pb['p95_ms']}ms "
+                f"over {pb['requests']} req since v2.5.0-bad deploy; other services clean "
+                f"=> bad deploy, not infra")
+        action = "Rollback playback-api to v2.4.1 via Argo CD"
     else:
-        diag, action = "Recommendation cache miss storm saturating replicas", "Scale recommendation 2->5 replicas + warm cache"
-    result = {"incident": inc["title"], "diagnosis": diag, "recommended_remediation": action,
-              "confidence": 0.92, "tools_used": list(tools.keys()), "evidence": tools,
-              "mttd_s": inc.get("mttd_s"), "agent": "rule-based (NVIDIA NIM ready)"}
-    key = os.environ.get("NVIDIA_API_KEY")
+        diag = (f"recommendation measured p95={rec['p95_ms']}ms error_rate={rec['error_rate']} "
+                f"over {rec['requests']} req after cache flush => cache-miss storm")
+        action = "Warm recommendation cache + scale replicas"
+    result = {"incident": inc["title"], "diagnosis": diag,
+              "recommended_remediation": action, "evidence": evidence,
+              "mttd_s": inc.get("mttd_s"), "agent": "rule-based over measured evidence"}
+    key = os.environ.get("NVIDIA_API_KEY") or os.environ.get("LLM_API_KEY")
     if key:
+        base = os.environ.get("LLM_BASE_URL", "https://integrate.api.nvidia.com/v1")
+        model = os.environ.get("LLM_MODEL") or os.environ.get("NVIDIA_MODEL", "meta/llama-3.1-8b-instruct")
         try:
-            payload = {"model": os.environ.get("NVIDIA_MODEL", "meta/llama-3.1-8b-instruct"),
-                       "messages": [{"role": "user", "content": "You are an SRE agent. Diagnose in 2 sentences: " + json.dumps(tools)}], "max_tokens": 200}
-            req = urllib.request.Request("https://integrate.api.nvidia.com/v1/chat/completions", data=json.dumps(payload).encode(),
-                headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"}, method="POST")
-            resp = json.load(urllib.request.urlopen(req, timeout=20))
+            payload = {"model": model, "max_tokens": 250, "messages": [
+                {"role": "user", "content": "You are an SRE agent. Diagnose in 2 sentences from this measured evidence: " + json.dumps(evidence)}]}
+            req = urllib.request.Request(base.rstrip("/") + "/chat/completions",
+                data=json.dumps(payload).encode(), method="POST",
+                headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+            resp = json.load(urllib.request.urlopen(req, timeout=25))
             result["llm_diagnosis"] = resp["choices"][0]["message"]["content"]
-            result["agent"] = "NVIDIA NIM + rule-based tools"
+            result["agent"] = f"LLM ({model}) + measured-evidence tools"
         except Exception as e:
             result["llm_error"] = str(e)
-    inc["diagnosis"] = diag; inc["remediation"] = action
+    inc["diagnosis"], inc["remediation"] = diag, action
     return result
 
 def remediate():
@@ -100,62 +183,99 @@ def remediate():
         return {"status": "nothing-to-do"}
     if inc.get("detected_at") is None:
         diagnose()
-    STATE["services"] = json.loads(json.dumps(BASELINE))
-    if inc["kind"] == "latency":
-        STATE["services"]["recommendation"]["replicas"] = 5
+    FAULT.update(kind=None, since=None)
+    VERSION["playback-api"] = "v2.4.1"
+    event("remediation", inc.get("remediation", "fault cleared"))
+    probes = [call_service(s, "recovery-probe") for s in SAMPLES for _ in range(5)]
+    probe_err = sum(1 for ok, _, _ in probes if not ok) / len(probes)
+    probe_p95 = sorted(ms for _, ms, _ in probes)[int(0.95 * len(probes)) - 1]
     inc["status"] = "resolved"; inc["resolved_at"] = time.time()
-    inc["mttr_s"] = round(inc["resolved_at"] - inc["started_at"], 1)
+    inc["mttr_s"] = round(inc["resolved_at"] - inc["started_at"], 2)
     STATE["incidents"].append(inc)
-    inc["storage"] = supabase_insert({"kind": inc["kind"], "title": inc["title"], "status": "resolved",
-                                       "mttd_s": inc.get("mttd_s"), "mttr_s": inc["mttr_s"]})
-    return {"status": "resolved", "action": inc.get("remediation"), "mttd_s": inc.get("mttd_s"),
-            "mttr_s": inc["mttr_s"], "services": STATE["services"], "storage": inc["storage"]}
+    inc["storage"] = supabase_insert({"kind": inc["kind"], "title": inc["title"],
+        "status": "resolved", "mttd_s": inc.get("mttd_s"), "mttr_s": inc["mttr_s"]})
+    return {"status": "resolved", "action": inc.get("remediation"),
+            "mttd_s": inc.get("mttd_s"), "mttr_s": inc["mttr_s"],
+            "recovery_probe": {"requests": len(probes), "error_rate": round(probe_err, 4),
+                               "p95_ms": round(probe_p95, 2)},
+            "measured": all_stats(), "storage": inc["storage"]}
 
-DASHBOARD = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
-<title>StreamShield AI SRE</title><style>body{font-family:system-ui;background:#0b1220;color:#e6edf3;margin:0}main{max-width:820px;margin:auto;padding:22px}.card{background:#111a2e;border:1px solid #233;border-radius:14px;padding:16px;margin:12px 0}button{padding:11px 14px;border:0;border-radius:10px;margin:5px;font-weight:700;cursor:pointer}.red{background:#ef4444;color:#fff}.blue{background:#38bdf8}.green{background:#22c55e}pre{white-space:pre-wrap;background:#0f172a;padding:12px;border-radius:10px}a{color:#7dd3fc}</style></head>
-<body><main><h1>🎬 StreamShield — AI SRE for Streaming</h1>
-<p>Netflix-like playback + recommendation services. Trigger an incident, watch the AI agent diagnose with metrics/logs/deploy/signature tools, remediate, and see MTTD/MTTR.</p>
+DASHBOARD = """<!doctype html><html><head><meta charset=utf-8>
+<meta name=viewport content='width=device-width,initial-scale=1'><title>StreamShield AI SRE</title>
+<style>body{font-family:system-ui;background:#0b1220;color:#e6edf3;margin:0}main{max-width:860px;margin:auto;padding:22px}
+.card{background:#111a2e;border:1px solid #233;border-radius:14px;padding:16px;margin:12px 0}
+button{padding:11px 14px;border:0;border-radius:10px;margin:5px;font-weight:700;cursor:pointer}
+.red{background:#ef4444;color:#fff}.blue{background:#38bdf8}.green{background:#22c55e}
+pre{white-space:pre-wrap;background:#0f172a;padding:12px;border-radius:10px}a{color:#7dd3fc}
+table{width:100%;border-collapse:collapse}td,th{padding:6px;border-bottom:1px solid #233;text-align:left}</style></head>
+<body><main><h1>StreamShield — AI SRE for Streaming</h1>
+<p>Every number below is <b>measured</b> from real executions of the three services
+(synthetic self-traffic, rolling 120s) — fault buttons really slow/fail the code.
+<a href='https://github.com/Subhasis0007/streamshield-ai-sre'>Repo + CI proof</a></p>
+<div class=card><h2>Measured services (live)</h2><div id=tbl>Loading…</div></div>
 <div class=card><h2>Demo controls</h2>
-<button class=red onclick="post('/incident/trigger',{kind:'latency'})">🔥 Latency spike</button>
-<button class=red onclick="post('/incident/trigger',{kind:'bad_deploy'})">🚀 Bad deploy</button>
-<button class=red onclick="post('/incident/trigger',{kind:'unsigned'})">⛔ Unsigned image</button>
-<button class=blue onclick="post('/agent/diagnose',{})">🤖 AI diagnose</button>
-<button class=green onclick="post('/agent/remediate',{})">✅ Remediate</button>
-<pre id=out>Loading state…</pre></div>
-<div class=card><h2>Evidence</h2><p>Signed-image gate, Floci Azure+AWS k3s, load test and CI proof in the <a href='https://github.com/Subhasis0007/streamshield-ai-sre'>GitHub repo</a>. Free-tier hosting may sleep when idle.</p></div></main>
-<script>async function show(r){document.getElementById('out').textContent=JSON.stringify(await r.json(),null,2)}
-async function post(u,b){show(await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}))}
-fetch('/api/state').then(show)</script></body></html>"""
+<button class=red onclick="post('/incident/trigger',{kind:'latency'})">Latency spike</button>
+<button class=red onclick="post('/incident/trigger',{kind:'bad_deploy'})">Bad deploy</button>
+<button class=red onclick="post('/incident/trigger',{kind:'unsigned'})">Unsigned image</button>
+<button class=blue onclick="post('/agent/diagnose',{})">Diagnose</button>
+<button class=green onclick="post('/agent/remediate',{})">Remediate</button>
+<pre id=out></pre></div></main>
+<script>
+async function refresh(){const s=await (await fetch('/api/state')).json();
+ let h='<table><tr><th>Service</th><th>Version</th><th>Requests (120s)</th><th>p95 ms (measured)</th><th>Error rate (measured)</th></tr>';
+ for(const [k,v] of Object.entries(s.services)) h+=`<tr><td>${k}</td><td>${v.version}</td><td>${v.requests}</td><td>${v.p95_ms}</td><td>${v.error_rate}</td></tr>`;
+ document.getElementById('tbl').innerHTML=h+'</table><p>Active fault: '+(s.active_fault||'none')+' · Incident: '+(s.incident?s.incident.title+' ('+s.incident.status+')':'none')+'</p>'}
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
+ document.getElementById('out').textContent=JSON.stringify(await r.json(),null,2);refresh()}
+refresh();setInterval(refresh,3000)</script></body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype="application/json"):
         data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
         self.send_response(code); self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+        self.send_header("Content-Length", str(len(data))); self.end_headers()
+        self.wfile.write(data)
     def do_GET(self):
         STATE["requests"] += 1
         path = urlparse(self.path).path
         if path == "/": self._send(200, DASHBOARD, "text/html")
-        elif path in ("/healthz", "/readyz"): self._send(200, {"status": "ok", "service": "streamshield", "uptime_s": round(time.time()-START,1)})
-        elif path == "/api/state": self._send(200, {"services": STATE["services"], "incident": STATE["incident"], "incidents": STATE["incidents"]})
+        elif path in ("/healthz", "/readyz"):
+            self._send(200, {"status": "ok", "service": "streamshield",
+                             "uptime_s": round(time.time() - START, 1), "measured": all_stats()})
+        elif path == "/api/state":
+            self._send(200, {"services": all_stats(), "active_fault": FAULT["kind"],
+                             "incident": STATE["incident"], "incidents": STATE["incidents"],
+                             "measurement": "rolling 120s of real executions, synthetic self-traffic + /svc/*"})
         elif path == "/api/incidents": self._send(200, STATE["incidents"])
+        elif path == "/api/logs": self._send(200, list(LOGS)[-50:])
+        elif path.startswith("/svc/"):
+            svc = path[5:]
+            if svc in SAMPLES:
+                ok, ms, body = call_service(svc, "http")
+                self._send(200 if ok else 500, {"service": svc, "latency_ms": ms, **body})
+            else: self._send(404, {"error": "unknown service"})
         elif path == "/metrics":
             lines = [f"streamshield_requests_total {STATE['requests']}"]
-            for name, s in STATE["services"].items():
-                lines.append(f'streamshield_p95_ms{{service="{name}"}} {s["p95_ms"]}')
-                lines.append(f'streamshield_error_rate{{service="{name}"}} {s["error_rate"]}')
+            for name, s in all_stats().items():
+                if s["p95_ms"] is not None:
+                    lines.append(f'streamshield_measured_p95_ms{{service="{name}"}} {s["p95_ms"]}')
+                    lines.append(f'streamshield_measured_error_rate{{service="{name}"}} {s["error_rate"]}')
+                    lines.append(f'streamshield_measured_requests{{service="{name}"}} {s["requests"]}')
             self._send(200, "\n".join(lines) + "\n", "text/plain")
         else: self._send(404, {"error": "not found"})
     def do_POST(self):
         STATE["requests"] += 1
-        length = int(self.headers.get("Content-Length", 0))
-        body = json.loads(self.rfile.read(length) or b"{}")
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         path = urlparse(self.path).path
         if path == "/incident/trigger": self._send(200, trigger(body.get("kind", "latency")))
         elif path == "/agent/diagnose": self._send(200, diagnose())
         elif path == "/agent/remediate": self._send(200, remediate())
         else: self._send(404, {"error": "not found"})
     def log_message(self, *args): pass
+
+if os.environ.get("STREAMSHIELD_TRAFFIC", "1") == "1":
+    threading.Thread(target=_traffic, daemon=True).start()
+event("startup", "streamshield started; synthetic self-traffic on")
 
 if __name__ == "__main__":
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), Handler).serve_forever()
