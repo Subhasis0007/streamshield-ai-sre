@@ -49,3 +49,21 @@ class TestMeasured(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestObservability(unittest.TestCase):
+    def test_histogram_counters_move_with_real_calls(self):
+        before = main.COUNTERS["playback-api"]["ok"] + main.COUNTERS["playback-api"]["error"]
+        hist_before = main.HIST["playback-api"][-1]
+        drive("playback-api", 5)
+        after = main.COUNTERS["playback-api"]["ok"] + main.COUNTERS["playback-api"]["error"]
+        self.assertEqual(after - before, 5)
+        self.assertEqual(main.HIST["playback-api"][-1] - hist_before, 5)
+        # cumulative buckets are monotonic non-decreasing
+        b = main.HIST["playback-api"]
+        self.assertEqual(b, sorted(b))
+    def test_loki_payload_shape(self):
+        p = main.loki_payload({"ts": 1700000000.0, "service": "playback-api", "level": "ERROR", "msg": "x"})
+        stream = p["streams"][0]
+        self.assertEqual(stream["stream"]["app"], "streamshield")
+        self.assertTrue(stream["values"][0][0].isdigit())
+        self.assertIn("playback-api", stream["values"][0][1])
