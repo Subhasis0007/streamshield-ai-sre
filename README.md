@@ -1,2 +1,62 @@
-# streamshield-ai-sre
-StreamShield: multi-cloud AI SRE for a Netflix-like streaming service. Live demo, incident agent, Floci Azure+AWS k3s, Kyverno signed-image gate, Supabase-ready.
+# 🎬 StreamShield — Multi-Cloud AI SRE for Streaming
+
+[![CI](https://github.com/Subhasis0007/streamshield-ai-sre/actions/workflows/ci.yml/badge.svg)](https://github.com/Subhasis0007/streamshield-ai-sre/actions/workflows/ci.yml)
+[![Floci](https://github.com/Subhasis0007/streamshield-ai-sre/actions/workflows/floci-multicloud.yml/badge.svg)](https://github.com/Subhasis0007/streamshield-ai-sre/actions/workflows/floci-multicloud.yml)
+
+**Live demo:** see Render URL in repo About (free tier may sleep ~50s on first hit).
+**By Subhasis Nanda, Bengaluru** — Azure production, AZ-400, DevOps/SRE.
+
+## Real-world story
+A Netflix-like platform: playback, recommendation and gateway services emit telemetry. A bad deploy spikes errors, a cache storm spikes latency, an attacker tries an unsigned image. StreamShield's AI SRE agent uses tools (metrics, logs, deploy history, image-signature status) to diagnose root cause, recommends/executes safe remediation (rollback/scale), records MTTD/MTTR, and Kyverno blocks unsigned deploys at admission.
+
+## Architecture
+```mermaid
+flowchart LR
+  U[Viewer] --> GW[Streaming gateway]
+  GW --> PB[Playback API]
+  GW --> REC[Recommendation]
+  PB --> K[(Redpanda/Kafka playback-events)]
+  REC --> R[(Redis cache + rate limit)]
+  K --> TEL[Telemetry ingestion]
+  TEL --> DB[(Supabase Postgres incidents)]
+  TEL --> AGENT[AI SRE agent]
+  AGENT -->|diagnose + remediate| PB
+  CI[GitHub Actions: test Trivy SBOM Cosign SLSA] --> IMG[Signed GHCR image]
+  IMG --> KY{Kyverno admission}
+  KY -->|signed| K3S[Floci AKS/EKS real k3s]
+  KY -->|unsigned| DENY[DENIED]
+  MQ[RabbitMQ notifications + DLQ] --> NOTIF[Notification/billing jobs]
+```
+
+## 3-minute recruiter demo
+1. Open live URL → dashboard shows playback/recommendation/gateway SLOs.
+2. Click **Bad deploy** → **AI diagnose** (tools + confidence + rollback plan) → **Remediate** → MTTD/MTTR + metrics recover.
+3. Click **Unsigned image** → blocked. Open green Floci workflow: real k3s pod, Kyverno denial, Kafka/RabbitMQ/Redis evidence, load test.
+
+## Honesty matrix
+| Capability | Status |
+|---|---|
+| Dashboard, incident trigger, AI agent (rule-based), remediation, MTTD/MTTR | **Running LIVE** (Render free) |
+| NVIDIA NIM LLM diagnosis | Code ready, activates when `NVIDIA_API_KEY` secret is set; demo works without it |
+| Supabase Postgres incidents | Schema + REST code ready; live DB when `SUPABASE_URL/KEY` secrets set, else in-memory |
+| Redpanda/Kafka 100 playback events, RabbitMQ queue+DLQ config, Redis cache/rate-limit | **Running in CI** (real containers) |
+| Floci Azure AKS (real k3s) + ACR, Kyverno signed/unsigned, load test | **Running in CI** |
+| Floci AWS S3/SQS/DynamoDB | **Running in CI** |
+| Helm, Argo CD/Rollouts, KEDA, Prometheus/Grafana, Terraform | Manifests in repo, validated/applied where noted in workflows |
+| Real Azure/AWS cloud | Not claimed. Same code targets real cloud by changing endpoint/credentials. |
+
+## Run locally (free)
+```bash
+docker compose up --build
+# http://localhost:8080  (app)  floci-az :4577  floci-aws :4566
+python3 -m unittest discover -s tests -v
+```
+
+## API
+`GET /healthz /readyz /metrics /api/state /api/incidents` · `POST /incident/trigger {kind: latency|bad_deploy|unsigned}` · `POST /agent/diagnose` · `POST /agent/remediate`
+
+## Interview deep-dive
+Kafka partitioning/lag & KEDA scaling · RabbitMQ DLQ/retry/idempotency · Redis cache stampede · canary rollback on SLO burn · Kyverno vs CI checks · Cosign keyless/SLSA/SBOM · AI agent guardrails (read-only tools, approval for writes, evals) · MTTD/MTTR & error budgets · multi-cloud portability vs lowest-common-denominator.
+
+## Evidence
+Green workflows + artifacts linked from Actions tab; numbers updated in release notes/README after each run. Sister project: [aks-secure-supply-chain](https://github.com/Subhasis0007/aks-secure-supply-chain) (signed-image gate proof: 500 req, p95 4.3ms, Kyverno denial).
