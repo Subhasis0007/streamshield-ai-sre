@@ -30,9 +30,37 @@ LOGS = deque(maxlen=200)                        # real structured log lines
 EVENTS = deque(maxlen=50)                       # real deploy/incident events
 STATE = {"incident": None, "incidents": [], "requests": 0}
 _counter = {"n": 0}
+# --- Prometheus counters/histogram (cumulative since start, real executions) ---
+BUCKETS_S = [0.001,0.002,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1.0]
+COUNTERS = {svc: {"ok":0,"error":0} for svc in SAMPLES}
+HIST = {svc: [0]* (len(BUCKETS_S)+1) for svc in SAMPLES}  # last = +Inf
+HIST_SUM_S = {svc: 0.0 for svc in SAMPLES}
+INCIDENTS_TOTAL = {}
+def _record_metric(svc, ms, ok):
+    COUNTERS[svc]["ok" if ok else "error"] += 1
+    sec = ms/1000.0; HIST_SUM_S[svc] += sec
+    for i,b in enumerate(BUCKETS_S):
+        if sec <= b: HIST[svc][i] += 1
+    HIST[svc][-1] += 1
+def loki_payload(entry):
+    return {"streams":[{"stream":{"app":"streamshield","service":entry["service"],"level":entry["level"]},
+      "values":[[str(int(entry["ts"]*1e9)), json.dumps(entry)]]}]}
+def _loki_push(entry):
+    url=os.environ.get("LOKI_URL")
+    if not url: return
+    try:
+        req=urllib.request.Request(url.rstrip("/")+"/loki/api/v1/push",
+          data=json.dumps(loki_payload(entry)).encode(),method="POST",
+          headers={"Content-Type":"application/json"})
+        urllib.request.urlopen(req,timeout=3)
+    except Exception: pass  # logging must never break the service
+
 
 def log(svc, level, msg):
-    LOGS.append({"ts": round(time.time(), 3), "service": svc, "level": level, "msg": msg})
+    entry={"ts": round(time.time(), 3), "service": svc, "level": level, "msg": msg}
+    LOGS.append(entry)
+    if os.environ.get("LOKI_URL"):
+        threading.Thread(target=_loki_push,args=(entry,),daemon=True).start()
 
 def event(kind, detail):
     EVENTS.append({"ts": round(time.time(), 3), "kind": kind, "detail": detail})
@@ -63,7 +91,7 @@ def call_service(svc, payload="demo"):
         body, ok = {"error": str(e)}, False
     ms = (time.time() - t0) * 1000
     with LOCK:
-        SAMPLES[svc].append((time.time(), ms, ok))
+        SAMPLES[svc].append((time.time(), ms, ok)); _record_metric(svc, ms, ok)
     return ok, round(ms, 2), body
 
 def stats(svc, window=WINDOW_S):
@@ -117,6 +145,7 @@ def trigger(kind="latency"):
                "diagnosis": f"signer {signer} not in trusted set {sorted(TRUSTED_SIGNERS)}",
                "remediation": "DENIED at admission - pod never started (Kyverno proof in CI)"}
         STATE["incidents"].append(inc); STATE["incident"] = inc
+        INCIDENTS_TOTAL[(kind,"blocked")]=INCIDENTS_TOTAL.get((kind,"blocked"),0)+1
         event("admission_denied", inc["diagnosis"]); log("admission", "WARN", inc["title"])
         inc["storage"] = supabase_insert({"kind": kind, "title": inc["title"], "status": "blocked"})
         return inc
@@ -192,6 +221,7 @@ def remediate():
     inc["status"] = "resolved"; inc["resolved_at"] = time.time()
     inc["mttr_s"] = round(inc["resolved_at"] - inc["started_at"], 2)
     STATE["incidents"].append(inc)
+    INCIDENTS_TOTAL[(inc["kind"],"resolved")]=INCIDENTS_TOTAL.get((inc["kind"],"resolved"),0)+1
     inc["storage"] = supabase_insert({"kind": inc["kind"], "title": inc["title"],
         "status": "resolved", "mttd_s": inc.get("mttd_s"), "mttr_s": inc["mttr_s"]})
     return {"status": "resolved", "action": inc.get("remediation"),
@@ -255,13 +285,26 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200 if ok else 500, {"service": svc, "latency_ms": ms, **body})
             else: self._send(404, {"error": "unknown service"})
         elif path == "/metrics":
-            lines = [f"streamshield_requests_total {STATE['requests']}"]
+            lines=["# HELP streamshield_request_duration_seconds Measured service latency",
+                   "# TYPE streamshield_request_duration_seconds histogram",
+                   "# HELP streamshield_service_requests_total Measured executions by result",
+                   "# TYPE streamshield_service_requests_total counter"]
             for name, s in all_stats().items():
+                for res in ("ok","error"):
+                    lines.append(f'streamshield_service_requests_total{{service="{name}",result="{res}"}} {COUNTERS[name][res]}')
+                for b,c in zip(BUCKETS_S,HIST[name]):
+                    lines.append(f'streamshield_request_duration_seconds_bucket{{service="{name}",le="{b}"}} {c}')
+                lines.append(f'streamshield_request_duration_seconds_bucket{{service="{name}",le="+Inf"}} {HIST[name][-1]}')
+                lines.append(f'streamshield_request_duration_seconds_sum{{service="{name}"}} {HIST_SUM_S[name]:.6f}')
+                lines.append(f'streamshield_request_duration_seconds_count{{service="{name}"}} {HIST[name][-1]}')
                 if s["p95_ms"] is not None:
                     lines.append(f'streamshield_measured_p95_ms{{service="{name}"}} {s["p95_ms"]}')
                     lines.append(f'streamshield_measured_error_rate{{service="{name}"}} {s["error_rate"]}')
-                    lines.append(f'streamshield_measured_requests{{service="{name}"}} {s["requests"]}')
-            self._send(200, "\n".join(lines) + "\n", "text/plain")
+            lines.append(f'streamshield_active_fault{{kind="{FAULT["kind"] or "none"}"}} {1 if FAULT["kind"] else 0}')
+            lines.append(f'streamshield_uptime_seconds {round(time.time()-START,1)}')
+            for (k,st),v in INCIDENTS_TOTAL.items():
+                lines.append(f'streamshield_incidents_total{{kind="{k}",status="{st}"}} {v}')
+            self._send(200, "\n".join(lines) + "\n", "text/plain; version=0.0.4")
         else: self._send(404, {"error": "not found"})
     def do_POST(self):
         STATE["requests"] += 1
