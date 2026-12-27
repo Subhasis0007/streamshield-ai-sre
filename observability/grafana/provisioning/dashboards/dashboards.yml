@@ -1,0 +1,3 @@
+apiVersion: 1
+providers:
+  - {name: streamshield, orgId: 1, folder: StreamShield, type: file, options: {path: /var/lib/grafana/dashboards}}
