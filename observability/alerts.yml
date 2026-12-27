@@ -1,0 +1,13 @@
+groups:
+- name: streamshield-slo
+  rules:
+  - alert: PlaybackErrorBudgetBurn
+    expr: sum(rate(streamshield_service_requests_total{service="playback-api",result="error"}[2m])) / clamp_min(sum(rate(streamshield_service_requests_total{service="playback-api"}[2m])),0.001) > 0.05
+    for: 15s
+    labels: {severity: page}
+    annotations: {summary: "playback-api error rate >5% (measured histogram/counters)"}
+  - alert: RecommendationP95High
+    expr: histogram_quantile(0.95, sum by (le) (rate(streamshield_request_duration_seconds_bucket{service="recommendation"}[2m]))) > 0.25
+    for: 15s
+    labels: {severity: ticket}
+    annotations: {summary: "recommendation p95 >250ms"}
