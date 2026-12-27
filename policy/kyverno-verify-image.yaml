@@ -1,0 +1,20 @@
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata: {name: verify-streamshield-image}
+spec:
+  background: false
+  rules:
+    - name: verify-cosign
+      match:
+        any:
+          - resources: {kinds: [Pod], namespaces: [streamshield]}
+      verifyImages:
+        - imageReferences: ["ghcr.io/subhasis0007/streamshield-ai-sre:*"]
+          failureAction: Enforce
+          attestors:
+            - count: 1
+              entries:
+                - keyless:
+                    subjectRegExp: "https://github.com/Subhasis0007/streamshield-ai-sre/.github/workflows/ci.yml@refs/heads/main"
+                    issuer: "https://token.actions.githubusercontent.com"
+                    rekor: {url: "https://rekor.sigstore.dev"}
