@@ -75,3 +75,16 @@ class TestLLMExtract(unittest.TestCase):
     def test_content_preferred(self):
         r={"choices":[{"message":{"content":"Root cause: bad deploy.","reasoning_content":"noise"}}]}
         self.assertEqual(main.extract_llm_text(r),"Root cause: bad deploy.")
+
+class TestLiveData(unittest.TestCase):
+    def test_pipeline_anomaly_dlq(self):
+        import live_data
+        recs=[{"source":"open-meteo","city":"Test","temperature_c":20.0} for _ in range(10)]
+        live_data.process(recs)
+        found=live_data.process([{"source":"open-meteo","city":"Test","temperature_c":60.0},
+                                 {"source":"usgs","place":"X","magnitude":6.1},
+                                 {"source":"bad"}])
+        self.assertGreaterEqual(len(found),2)
+        st=live_data.state(); self.assertGreaterEqual(st["dlq"],1); self.assertGreater(st["consumed"],0)
+    def test_canary_experiment(self):
+        inc=main.trigger("canary"); self.assertIn(inc["status"],("promoted","rolled-back"))
