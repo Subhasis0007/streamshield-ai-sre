@@ -163,6 +163,17 @@ def trigger(kind="latency"):
     STATE["incident"] = inc
     return inc
 
+def extract_llm_text(resp):
+    """NIM reasoning models may return content=null + reasoning_content."""
+    try:
+        msg = resp["choices"][0]["message"]
+    except Exception:
+        return None
+    text = (msg.get("content") or msg.get("reasoning_content") or "").strip()
+    if "</think>" in text:
+        text = text.split("</think>", 1)[1].strip()
+    return text or None
+
 def diagnose():
     inc = STATE["incident"]
     measured = all_stats()
@@ -191,15 +202,15 @@ def diagnose():
     key = os.environ.get("NVIDIA_API_KEY") or os.environ.get("LLM_API_KEY")
     if key:
         base = os.environ.get("LLM_BASE_URL", "https://integrate.api.nvidia.com/v1")
-        model = os.environ.get("LLM_MODEL") or os.environ.get("NVIDIA_MODEL", "meta/llama-3.1-8b-instruct")
+        model = os.environ.get("LLM_MODEL") or os.environ.get("NVIDIA_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
         try:
-            payload = {"model": model, "max_tokens": 250, "messages": [
+            payload = {"model": model, "max_tokens": 1024, "temperature": 0.2, "messages": [
                 {"role": "user", "content": "You are an SRE agent. Diagnose in 2 sentences from this measured evidence: " + json.dumps(evidence)}]}
             req = urllib.request.Request(base.rstrip("/") + "/chat/completions",
                 data=json.dumps(payload).encode(), method="POST",
                 headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
             resp = json.load(urllib.request.urlopen(req, timeout=25))
-            result["llm_diagnosis"] = resp["choices"][0]["message"]["content"]
+            result["llm_diagnosis"] = extract_llm_text(resp)
             result["agent"] = f"LLM ({model}) + measured-evidence tools"
         except Exception as e:
             result["llm_error"] = str(e)
