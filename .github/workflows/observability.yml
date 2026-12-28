@@ -1,0 +1,96 @@
+name: Observability proof (Prometheus Grafana Loki k6)
+on:
+  push:
+    branches: [main]
+    paths: ["app/**", "observability/**", "load/**", ".github/workflows/observability.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  observability:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start app + Prometheus + Loki + Grafana (real containers)
+        run: |
+          docker compose -f observability/docker-compose.observability.yml up -d --build
+          for u in http://127.0.0.1:8080/healthz http://127.0.0.1:9090/-/healthy http://127.0.0.1:3100/ready http://127.0.0.1:3000/api/health; do
+            echo "wait $u"; for i in $(seq 1 30); do curl -sf "$u" >/dev/null && break; sleep 3; done; curl -sf "$u"
+          done
+      - name: Healthy traffic, then bad deploy (real fault)
+        run: |
+          sleep 12
+          curl -sf http://127.0.0.1:8080/api/state > obs-healthy.json
+          curl -sf -X POST http://127.0.0.1:8080/incident/trigger -H 'Content-Type: application/json' -d '{"kind":"bad_deploy"}'
+          sleep 20
+          curl -sf -X POST http://127.0.0.1:8080/agent/diagnose -H 'Content-Type: application/json' -d '{}' > obs-diagnosis.json
+          curl -sf http://127.0.0.1:8080/metrics > obs-metrics.txt
+          grep -q 'streamshield_request_duration_seconds_bucket' obs-metrics.txt
+          grep -q 'result="error"' obs-metrics.txt
+      - name: Assert Prometheus PromQL, Loki logs, Grafana dashboard
+        run: |
+          python3 - <<'EOF'
+          import json, urllib.parse, urllib.request
+          def get(u):
+              return json.load(urllib.request.urlopen(u, timeout=10))
+          def prom(q):
+              return get("http://127.0.0.1:9090/api/v1/query?query="+urllib.parse.quote(q))["data"]["result"]
+          p95 = prom('histogram_quantile(0.95, sum by (le,service) (rate(streamshield_request_duration_seconds_bucket[2m])))')
+          errs = prom('sum(streamshield_service_requests_total{service="playback-api",result="error"})')
+          alerts = get("http://127.0.0.1:9090/api/v1/rules")["data"]["groups"]
+          print("PROOF prom p95 series:", [(r["metric"].get("service"), r["value"][1]) for r in p95])
+          print("PROOF playback error counter:", errs[0]["value"][1] if errs else None)
+          print("PROOF alert groups:", [g["name"] for g in alerts])
+          assert len(p95) >= 3, "p95 for all 3 services from real histogram"
+          assert errs and float(errs[0]["value"][1]) > 5, "bad deploy really counted errors"
+          q = urllib.parse.quote('{app="streamshield"}')
+          loki = get(f"http://127.0.0.1:3100/loki/api/v1/query_range?query={q}&limit=50")
+          streams = loki["data"]["result"]
+          lines = [v[1] for s in streams for v in s["values"]]
+          print("PROOF loki lines:", len(lines)); print("\n".join(lines[:5]))
+          assert any("playback" in l for l in lines), "real app logs ingested by Loki"
+          dash = get("http://127.0.0.1:3000/api/dashboards/uid/streamshield-sre")
+          print("PROOF grafana dashboard:", dash["dashboard"]["title"], len(dash["dashboard"]["panels"]), "panels")
+          assert len(dash["dashboard"]["panels"]) == 4
+          json.dump({"p95":p95,"playback_errors":errs,"loki_lines":len(lines),
+                     "dashboard":dash["dashboard"]["title"]}, open("obs-proof.json","w"), indent=1)
+          EOF
+      - name: Remediate and verify recovery
+        run: |
+          curl -sf -X POST http://127.0.0.1:8080/agent/remediate -H 'Content-Type: application/json' -d '{}' > obs-remediation.json
+          python3 -c "import json;r=json.load(open('obs-remediation.json'));print('PROOF recovery',r);assert r['recovery_probe']['error_rate']==0.0"
+      - name: k6 load test (20 VUs, 30s, real HTTP)
+        run: |
+          docker run --rm --network host -v "$PWD/load:/load" -e BASE=http://127.0.0.1:8080 \
+            grafana/k6:0.55.0 run --summary-export=/load/k6-summary.json /load/k6.js || true
+          sudo cp load/k6-summary.json obs-k6-summary.json 2>/dev/null || cp load/k6-summary.json obs-k6-summary.json
+          python3 - <<'EOF'
+          import json; m=json.load(open("obs-k6-summary.json"))["metrics"]
+          print("PROOF k6 http_reqs:", m["http_reqs"]["values"])
+          print("PROOF k6 duration ms:", {k:m["http_req_duration"]["values"][k] for k in ("avg","p(90)","p(95)","max")})
+          print("PROOF k6 failed:", m["http_req_failed"]["values"])
+          assert m["http_reqs"]["values"]["count"] > 500
+          assert m["http_req_duration"]["values"]["p(95)"] < 500
+          EOF
+      - name: Grafana screenshot (Playwright)
+        run: |
+          pip install -q playwright && python -m playwright install --with-deps chromium >/dev/null 2>&1 || python -m playwright install chromium
+          python3 - <<'EOF'
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              b=p.chromium.launch(); pg=b.new_page(viewport={"width":1600,"height":1000})
+              pg.goto("http://127.0.0.1:3000/d/streamshield-sre?orgId=1&refresh=5s", wait_until="networkidle", timeout=60000)
+              pg.wait_for_timeout(8000); pg.screenshot(path="grafana-dashboard.png", full_page=True); b.close()
+          print("screenshot saved")
+          EOF
+          ls -lh grafana-dashboard.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: observability-proof
+          path: |
+            obs-*.json
+            obs-metrics.txt
+            grafana-dashboard.png
+      - name: Logs on failure
+        if: failure()
+        run: docker compose -f observability/docker-compose.observability.yml logs --tail=100
