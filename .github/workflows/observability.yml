@@ -67,12 +67,16 @@ jobs:
           cp load/k6-summary.json obs-k6-summary.json
           python3 - <<'EOF'
           import json; m=json.load(open("obs-k6-summary.json"))["metrics"]
-          print("PROOF k6 http_reqs:", m["http_reqs"]["values"])
-          print("PROOF k6 duration ms:", {k:m["http_req_duration"]["values"][k] for k in ("avg","p(90)","p(95)","max")})
-          print("PROOF k6 failed:", m["http_req_failed"]["values"])
-          assert m["http_reqs"]["values"]["count"] > 500
-          assert m["http_req_duration"]["values"]["p(95)"] < 500
-          assert m["http_req_failed"]["values"]["rate"] < 0.05
+          def v(name):  # summary-export is flat; handleSummary nests under "values"
+              d=m[name]; return d.get("values", d)
+          reqs, dur, failed = v("http_reqs"), v("http_req_duration"), v("http_req_failed")
+          print("PROOF k6 http_reqs:", reqs)
+          print("PROOF k6 duration ms:", {k:dur.get(k) for k in ("avg","p(90)","p(95)","max")})
+          print("PROOF k6 failed:", failed)
+          assert reqs["count"] > 500, reqs
+          assert dur["p(95)"] < 500, dur
+          rate = failed.get("rate", failed.get("value", 0))
+          assert rate < 0.05, failed
           EOF
       - name: Grafana screenshot (Playwright)
         run: |
