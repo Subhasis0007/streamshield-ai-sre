@@ -22,13 +22,16 @@ ch.queue_declare("playback.dlq"); ch.queue_declare("playback.events",arguments={
 for i in range(50): ch.basic_publish("","playback.events",json.dumps({"i":i}))
 ch.basic_publish("","playback.events",json.dumps({"poison":True}))
 # consume: ack good, nack poison -> DLQ
-consumed=0
+consumed=0; poison_done=False
 for method,props,body in ch.consume("playback.events",inactivity_timeout=10):
     if method is None: break
-    if json.loads(body).get("poison"): ch.basic_nack(method.delivery_tag,requeue=False)
+    if json.loads(body).get("poison"): ch.basic_nack(method.delivery_tag,requeue=False); poison_done=True
     else: ch.basic_ack(method.delivery_tag); consumed+=1
-    if consumed>=50: break
-time.sleep(2)
+    if consumed>=50 and poison_done: break
+dlq=0
+for _ in range(10):
+ time.sleep(1); dlq=ch.queue_declare("playback.dlq",passive=True).method.message_count
+ if dlq>=1: break
 dlq=ch.queue_declare("playback.dlq",passive=True).method.message_count
 print(f"PROOF rabbit consumed={consumed} dlq={dlq}"); assert consumed==50 and dlq>=1
 conn.close()
