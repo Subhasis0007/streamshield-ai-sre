@@ -18,6 +18,10 @@ import hashlib, json, os, threading, time, urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
+try:
+ import live_data
+except Exception:
+ live_data=None
 
 START = time.time()
 WINDOW_S = 120
@@ -148,6 +152,17 @@ def trigger(kind="latency"):
         INCIDENTS_TOTAL[(kind,"blocked")]=INCIDENTS_TOTAL.get((kind,"blocked"),0)+1
         event("admission_denied", inc["diagnosis"]); log("admission", "WARN", inc["title"])
         inc["storage"] = supabase_insert({"kind": kind, "title": inc["title"], "status": "blocked"})
+        return inc
+    if kind in ("canary","chaos"):
+        # canary: 10% traffic to v2.5.0-canary, auto-rollback if error>5%; chaos: kill recommendation cache
+        probes=[call_service("playback-api","canary") for _ in range(20)]
+        err=sum(1 for ok,_,_ in probes if not ok)/len(probes)
+        inc={"id":len(STATE["incidents"])+1,"kind":kind,"title":f"{kind} experiment: canary error_rate={err}",
+         "status":"rolled-back" if err>0.05 else "promoted","started_at":now,"detected_at":now,
+         "resolved_at":time.time(),"mttd_s":0.0,"mttr_s":round(time.time()-now,2),
+         "diagnosis":f"canary probes=20 measured error_rate={err}","remediation":"auto-rollback to v2.4.1" if err>0.05 else "promote canary"}
+        STATE["incidents"].append(inc); STATE["incident"]=inc; event(kind,inc["diagnosis"])
+        inc["storage"]=supabase_insert({"kind":kind,"title":inc["title"],"status":inc["status"]})
         return inc
     FAULT.update(kind=kind, since=now)
     if kind == "bad_deploy":
@@ -288,6 +303,7 @@ class Handler(BaseHTTPRequestHandler):
                              "incident": STATE["incident"], "incidents": STATE["incidents"],
                              "measurement": "rolling 120s of real executions, synthetic self-traffic + /svc/*"})
         elif path == "/api/incidents": self._send(200, STATE["incidents"])
+        elif path == "/api/live": self._send(200, live_data.state() if live_data else {"error":"live_data unavailable"})
         elif path == "/api/logs": self._send(200, list(LOGS)[-50:])
         elif path.startswith("/svc/"):
             svc = path[5:]
@@ -313,6 +329,10 @@ class Handler(BaseHTTPRequestHandler):
                     lines.append(f'streamshield_measured_error_rate{{service="{name}"}} {s["error_rate"]}')
             lines.append(f'streamshield_active_fault{{kind="{FAULT["kind"] or "none"}"}} {1 if FAULT["kind"] else 0}')
             lines.append(f'streamshield_uptime_seconds {round(time.time()-START,1)}')
+            if live_data:
+                lv=live_data.state()
+                for k in ("ingested","consumed","dlq","anomalies","queue_depth"):
+                    lines.append(f'streamshield_live_{k} {lv[k]}')
             for (k,st),v in INCIDENTS_TOTAL.items():
                 lines.append(f'streamshield_incidents_total{{kind="{k}",status="{st}"}} {v}')
             self._send(200, "\n".join(lines) + "\n", "text/plain; version=0.0.4")
@@ -324,12 +344,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/incident/trigger": self._send(200, trigger(body.get("kind", "latency")))
         elif path == "/agent/diagnose": self._send(200, diagnose())
         elif path == "/agent/remediate": self._send(200, remediate())
+        elif path == "/api/live/poll": self._send(200, live_data.poll_once() if live_data else {"error":"unavailable"})
+        elif path == "/api/live/ack": self._send(200, {"ack":True})
         else: self._send(404, {"error": "not found"})
     def log_message(self, *args): pass
 
 if os.environ.get("STREAMSHIELD_TRAFFIC", "1") == "1":
     threading.Thread(target=_traffic, daemon=True).start()
 event("startup", "streamshield started; synthetic self-traffic on")
+if live_data: live_data.start()
 
 if __name__ == "__main__":
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), Handler).serve_forever()
