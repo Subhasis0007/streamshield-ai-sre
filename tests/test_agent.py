@@ -67,3 +67,11 @@ class TestObservability(unittest.TestCase):
         self.assertEqual(stream["stream"]["app"], "streamshield")
         self.assertTrue(stream["values"][0][0].isdigit())
         self.assertIn("playback-api", stream["values"][0][1])
+
+class TestLLMExtract(unittest.TestCase):
+    def test_reasoning_content_fallback(self):
+        r={"choices":[{"message":{"content":None,"reasoning_content":"<think>x</think>Rollback playback-api."}}]}
+        self.assertEqual(main.extract_llm_text(r),"Rollback playback-api.")
+    def test_content_preferred(self):
+        r={"choices":[{"message":{"content":"Root cause: bad deploy.","reasoning_content":"noise"}}]}
+        self.assertEqual(main.extract_llm_text(r),"Root cause: bad deploy.")
