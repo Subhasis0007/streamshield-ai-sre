@@ -26,6 +26,8 @@ jobs:
           docker run -d --name app -p 8080:8080 $IMAGE:latest
           sleep 2
           curl -f http://127.0.0.1:8080/healthz
+          curl -sf -X POST http://127.0.0.1:8080/api/live/poll -H 'Content-Type: application/json' -d '{}'
+          curl -sf http://127.0.0.1:8080/api/live | grep -q open-meteo
           curl -sf -X POST http://127.0.0.1:8080/incident/trigger -H 'Content-Type: application/json' -d '{"kind":"latency"}'
           curl -sf -X POST http://127.0.0.1:8080/agent/diagnose -H 'Content-Type: application/json' -d '{}'
           curl -sf -X POST http://127.0.0.1:8080/agent/remediate -H 'Content-Type: application/json' -d '{}'
