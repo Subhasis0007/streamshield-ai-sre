@@ -1,0 +1,48 @@
+# Full free/OSS stack: docker compose -f docker-compose.full.yml up --build
+services:
+  redis: {image: redis:7-alpine, ports: ["6379:6379"]}
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    ports: ["5672:5672","15672:15672"]
+    healthcheck: {test: ["CMD","rabbitmq-diagnostics","-q","ping"], interval: 5s, timeout: 3s, retries: 20}
+  redpanda:
+    image: redpandadata/redpanda:v24.2.7
+    command: redpanda start --smp 1 --memory 512M --overprovisioned --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092 --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+    ports: ["19092:19092"]
+  playback-api:
+    build: ./services
+    environment: {SERVICE: playback-api, PORT: "8081", REDIS_HOST: redis}
+    ports: ["8081:8081"]
+    depends_on: [redis, rabbitmq]
+  recommendation:
+    build: ./services
+    environment: {SERVICE: recommendation, PORT: "8082", REDIS_HOST: redis}
+    ports: ["8082:8082"]
+    depends_on: [redis]
+  streaming-gateway:
+    build: ./services
+    environment: {SERVICE: streaming-gateway, PORT: "8083", PLAYBACK_URL: "http://playback-api:8081", RECO_URL: "http://recommendation:8082"}
+    ports: ["8083:8083"]
+    depends_on: [playback-api, recommendation]
+  worker:
+    build: ./services
+    environment: {SERVICE: worker, PORT: "8084", REDIS_HOST: redis}
+    ports: ["8084:8084"]
+    depends_on: [redis]
+  streamshield:
+    build: .
+    environment: {PORT: "8080", LOKI_URL: "http://loki:3100"}
+    ports: ["8080:8080"]
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    volumes: ["./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro","./observability/alerts.yml:/etc/prometheus/alerts.yml:ro"]
+    ports: ["9090:9090"]
+  loki:
+    image: grafana/loki:3.1.1
+    command: -config.file=/etc/loki/local-config.yaml
+    ports: ["3100:3100"]
+  grafana:
+    image: grafana/grafana:11.2.0
+    environment: {GF_AUTH_ANONYMOUS_ENABLED: "true", GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer}
+    volumes: ["./observability/grafana/provisioning:/etc/grafana/provisioning:ro","./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro"]
+    ports: ["3000:3000"]
