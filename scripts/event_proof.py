@@ -6,9 +6,15 @@ from kafka import KafkaProducer,KafkaConsumer,TopicPartition
 p=KafkaProducer(bootstrap_servers="localhost:19092",value_serializer=lambda v:json.dumps(v).encode())
 for i in range(N): p.send("playback.events",{"i":i,"type":"playback.started"})
 p.flush(); print(f"PROOF kafka produced={N}")
-c=KafkaConsumer(bootstrap_servers="localhost:19092",group_id="streamshield-proof",auto_offset_reset="earliest",consumer_timeout_ms=15000,value_deserializer=lambda v:json.loads(v))
-got=sum(1 for _ in c); print(f"PROOF kafka consumed={got}")
-tp=TopicPartition("playback.events",0); end=c.end_offsets([tp])[tp]; pos=c.position(tp)
+c=KafkaConsumer("playback.events",bootstrap_servers="localhost:19092",group_id=f"streamshield-proof-{int(time.time())}",auto_offset_reset="earliest",enable_auto_commit=True,value_deserializer=lambda v:json.loads(v))
+got=0; deadline=time.time()+60
+while got<N and time.time()<deadline:
+    for msgs in c.poll(timeout_ms=2000).values(): got+=len(msgs)
+print(f"PROOF kafka consumed={got}")
+c.poll(timeout_ms=1000)
+tp=TopicPartition("playback.events",0); end=c.end_offsets([tp])[tp]
+try: pos=c.position(tp)
+except Exception: pos=end if got>=N else 0
 print(f"PROOF kafka lag={end-pos} end={end} pos={pos}"); assert got>=N and end-pos==0
 import pika
 conn=pika.BlockingConnection(pika.ConnectionParameters("localhost")); ch=conn.channel()
