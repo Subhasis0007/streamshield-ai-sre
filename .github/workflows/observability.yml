@@ -61,9 +61,10 @@ jobs:
           python3 -c "import json;r=json.load(open('obs-remediation.json'));print('PROOF recovery',r);assert r['recovery_probe']['error_rate']==0.0"
       - name: k6 load test (20 VUs, 30s, real HTTP)
         run: |
-          docker run --rm --network host -v "$PWD/load:/load" -e BASE=http://127.0.0.1:8080 \
-            grafana/k6:0.55.0 run --summary-export=/load/k6-summary.json /load/k6.js || true
-          sudo cp load/k6-summary.json obs-k6-summary.json 2>/dev/null || cp load/k6-summary.json obs-k6-summary.json
+          chmod 777 load
+          docker run --rm --user root --network host -v "$PWD/load:/load" -e BASE=http://127.0.0.1:8080 \
+            grafana/k6:0.55.0 run --summary-export=/load/k6-summary.json /load/k6.js
+          cp load/k6-summary.json obs-k6-summary.json
           python3 - <<'EOF'
           import json; m=json.load(open("obs-k6-summary.json"))["metrics"]
           print("PROOF k6 http_reqs:", m["http_reqs"]["values"])
@@ -71,6 +72,7 @@ jobs:
           print("PROOF k6 failed:", m["http_req_failed"]["values"])
           assert m["http_reqs"]["values"]["count"] > 500
           assert m["http_req_duration"]["values"]["p(95)"] < 500
+          assert m["http_req_failed"]["values"]["rate"] < 0.05
           EOF
       - name: Grafana screenshot (Playwright)
         run: |
