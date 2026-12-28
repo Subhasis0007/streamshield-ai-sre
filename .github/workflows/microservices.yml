@@ -17,7 +17,7 @@ jobs:
       - name: Event proof (Kafka lag, Rabbit DLQ, Redis worker lag/DLQ)
         run: |
           pip install -q kafka-python pika redis
-          python3 scripts/event_proof.py | tee event-proof.txt
+          set -o pipefail; python3 scripts/event_proof.py | tee event-proof.txt
       - uses: actions/upload-artifact@v4
         with: {name: event-proof, path: event-proof.txt}
       - if: failure()
