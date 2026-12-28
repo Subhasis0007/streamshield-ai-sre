@@ -110,3 +110,9 @@ CI/local compose, not on the live URL. No paid cloud, no card.
 | Hosting (free) | Render, Koyeb, Northflank | Render **LIVE**; microservices hosting pending |
 
 Real-world scenarios simulated: bad deploy → LLM diagnosis → rollback + recovery probe; latency/cache storm; unsigned-image supply-chain attack blocked at admission; event lag/poison-message DLQ; error-budget burn alerts; load at scale (k6). All reproducible free: `docker compose -f docker-compose.full.yml up --build`.
+
+## v2 — Real-world live data (not synthetic-only)
+Ingests **real public data, free, no key**: Open-Meteo weather (Bengaluru/Mumbai/Delhi/Chennai/Pune) + USGS earthquakes (2.5+ past hour), every 5 min.
+Pipeline: poll → queue (in-process LIVE; Redpanda/Kafka in CI compose; QStash publish when `QSTASH_TOKEN` set) → cache (Upstash Redis REST when env set, else memory) → z-score/magnitude anomaly detection → incident + Supabase. DLQ for poison records.
+Endpoints: `GET /api/live` (ingested/consumed/dlq/anomalies/latest), `POST /api/live/poll`, `POST /incident/trigger {"kind":"canary"|"chaos"}` (canary probes + auto-rollback/promote), Prometheus `streamshield_live_*` gauges.
+Honesty: weather/quake data is real; queue/cache upgrade only when env secrets present (labelled in `/api/live`); Kafka/RabbitMQ/Floci/Grafana-Loki full stack = CI/local compose; Render+Fly = live app tier.
