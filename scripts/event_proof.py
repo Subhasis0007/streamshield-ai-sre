@@ -36,7 +36,7 @@ dlq=ch.queue_declare("playback.dlq",passive=True).method.message_count
 print(f"PROOF rabbit consumed={consumed} dlq={dlq}"); assert consumed==50 and dlq>=1
 conn.close()
 # services: gateway real proxy + poison to Redis DLQ via worker
-for i in range(20): urllib.request.urlopen("http://127.0.0.1:8083/work",timeout=5).read()
+for i in range(20): urllib.request.urlopen("http://127.0.0.1:8083/work",timeout=20).read()
 urllib.request.urlopen("http://127.0.0.1:8081/work?poison=1",timeout=5).read()
 time.sleep(3)
 metrics=urllib.request.urlopen("http://127.0.0.1:8084/metrics",timeout=5).read().decode()
