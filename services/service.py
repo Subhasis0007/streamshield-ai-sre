@@ -13,7 +13,7 @@ RABBIT=os.environ.get("RABBITMQ_URL","http://guest:guest@rabbitmq:15672")
 FAULT={"kind":None}; M={"ok":0,"error":0,"cache_hit":0,"cache_miss":0,"consumed":0,"dlq":0}
 def redis_cmd(*args):
     try:
-        s=socket.create_connection(REDIS,timeout=3)
+        s=socket.create_connection(REDIS,timeout=2); s.settimeout(2)
         cmd=f"*{len(args)}\r\n".join([""]+[f"${len(str(a))}\r\n{a}\r\n" for a in args])
         # build properly
         out=f"*{len(args)}\r\n"+"".join(f"${len(str(a).encode())}\r\n{a}\r\n" for a in args)
@@ -34,7 +34,7 @@ def work(payload="demo"):
     if SVC=="playback-api":
         if FAULT["kind"]=="bad_deploy" and int(d[:2],16)%10<7: raise RuntimeError("upstream 500 v2.5.0-bad")
         ev={"type":"playback.started","session":d[:16],"ts":time.time(),"poison":payload=="poison"}
-        redis_cmd("RPUSH","playback:events",json.dumps(ev)); publish_rabbit(ev)
+        redis_cmd("RPUSH","playback:events",json.dumps(ev)); threading.Thread(target=publish_rabbit,args=(ev,),daemon=True).start()
         return {"session":d[:16],"bitrate_kbps":4500,"event_published":True}
     if SVC=="recommendation":
         if FAULT["kind"]=="latency": time.sleep(0.35)
