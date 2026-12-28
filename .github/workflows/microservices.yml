@@ -1,0 +1,24 @@
+name: Microservices + Events proof (Redpanda RabbitMQ Redis)
+on:
+  push: {branches: [main], paths: ["services/**","scripts/**","docker-compose.full.yml",".github/workflows/microservices.yml"]}
+  workflow_dispatch:
+permissions: {contents: read}
+jobs:
+  events:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start full free stack
+        run: |
+          docker compose -f docker-compose.full.yml up -d --build redis rabbitmq redpanda playback-api recommendation streaming-gateway worker
+          for u in http://127.0.0.1:8081/healthz http://127.0.0.1:8082/healthz http://127.0.0.1:8083/healthz http://127.0.0.1:8084/healthz http://127.0.0.1:15672/api/overview; do
+            for i in $(seq 1 40); do curl -sf -u guest:guest "$u" >/dev/null && break; sleep 3; done; curl -sf -u guest:guest "$u"; echo " OK $u"; done
+          sleep 10
+      - name: Event proof (Kafka lag, Rabbit DLQ, Redis worker lag/DLQ)
+        run: |
+          pip install -q kafka-python pika redis
+          python3 scripts/event_proof.py | tee event-proof.txt
+      - uses: actions/upload-artifact@v4
+        with: {name: event-proof, path: event-proof.txt}
+      - if: failure()
+        run: docker compose -f docker-compose.full.yml logs --tail=120
